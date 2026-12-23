@@ -1,0 +1,10 @@
+[package]
+name = "glitch-samba"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+smb2 = "0.45"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
