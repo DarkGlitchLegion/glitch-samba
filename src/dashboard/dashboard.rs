@@ -1,6 +1,9 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Order, Pos2,
@@ -11,7 +14,10 @@ use super::helpers::{
     FileKind, file_name_from_path, format_bytes, format_filetime, friendly_error, join_path,
     parent_path, validate_name,
 };
-use super::smb::{ConnectionConfig, DiskUsage, Entry, Operation, PixelImage, Reply, run_operation};
+use super::smb::{
+    ConnectionConfig, DiskUsage, Entry, Operation, PixelImage, Reply, SmbWorker,
+    TransferControl, TransferProgress,
+};
 use super::theme::{
     Icon, Palette, apply_theme, danger_button, draw_logo_mark, icon_button, paint_entry_icon,
     primary_button, secondary_button, subtle_button,
@@ -83,6 +89,28 @@ struct UnsupportedState {
     size: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferStatus {
+    Queued,
+    Running,
+    Cancelling,
+    Complete,
+    Cancelled,
+    Failed,
+}
+
+struct TransferItem {
+    id: u64,
+    label: String,
+    operation: Operation,
+    status: TransferStatus,
+    current_name: String,
+    completed_bytes: u64,
+    total_bytes: u64,
+    error: Option<String>,
+    completed_uploads: Arc<Mutex<HashSet<String>>>,
+}
+
 struct SmbApp {
     // Theme
     dark_mode: bool,
@@ -135,7 +163,14 @@ struct SmbApp {
     status_text: String,
 
     // Async worker
+    worker: SmbWorker,
     reply_rx: Option<Receiver<Reply>>,
+    progress_rx: Option<Receiver<TransferProgress>>,
+    transfer_queue: Vec<TransferItem>,
+    show_transfer_queue: bool,
+    next_transfer_id: u64,
+    active_transfer_id: Option<u64>,
+    active_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for SmbApp {
@@ -178,6 +213,16 @@ impl Default for SmbApp {
             toasts: Vec::new(),
             status_text: "Ready".into(),
             reply_rx: None,
+            worker: SmbWorker::new(),
+            progress_rx: None,
+            transfer_queue: Vec::new(),
+            show_transfer_queue: false,
+            next_transfer_id: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
+            active_transfer_id: None,
+            active_cancel: None,
         }
     }
 }
@@ -216,26 +261,113 @@ impl SmbApp {
         }
     }
 
-    fn submit(&mut self, operation: Operation, label: impl Into<String>) {
+    fn submit(&mut self, mut operation: Operation, label: impl Into<String>) {
+        let label = label.into();
+        match &mut operation {
+            Operation::UploadItems { transfer_id, .. }
+            | Operation::DownloadFile { transfer_id, .. } => {
+                let id = self.next_transfer_id;
+                self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+                *transfer_id = id;
+                self.transfer_queue.push(TransferItem {
+                    id,
+                    label,
+                    operation,
+                    status: TransferStatus::Queued,
+                    current_name: String::new(),
+                    completed_bytes: 0,
+                    total_bytes: 0,
+                    error: None,
+                    completed_uploads: Arc::new(Mutex::new(HashSet::new())),
+                });
+                self.show_transfer_queue = true;
+                self.start_next_transfer();
+                return;
+            }
+            _ => {}
+        }
         if self.busy {
             return;
         }
         let config = self.connection_config();
-        let (tx, rx) = mpsc::channel();
-        self.reply_rx = Some(rx);
+        self.reply_rx = Some(self.worker.submit(config, operation, None));
         self.busy = true;
-        self.busy_label = label.into();
+        self.busy_label = label;
         self.status_text = self.busy_label.clone();
+    }
 
-        std::thread::spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())
-                .and_then(|runtime| runtime.block_on(run_operation(&config, operation)));
-            let reply = result.unwrap_or_else(Reply::Error);
-            let _ = tx.send(reply);
-        });
+    fn start_next_transfer(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(index) = self
+            .transfer_queue
+            .iter()
+            .position(|item| item.status == TransferStatus::Queued)
+        else {
+            return;
+        };
+        let (id, operation, label, completed_uploads) = {
+            let item = &mut self.transfer_queue[index];
+            item.status = TransferStatus::Running;
+            item.error = None;
+            item.completed_bytes = 0;
+            item.total_bytes = 0;
+            item.current_name.clear();
+            (
+                item.id,
+                item.operation.clone(),
+                item.label.clone(),
+                item.completed_uploads.clone(),
+            )
+        };
+        let config = self.connection_config();
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.busy = true;
+        self.busy_label = label;
+        self.status_text = self.busy_label.clone();
+        self.active_transfer_id = Some(id);
+        self.active_cancel = Some(cancel.clone());
+        self.progress_rx = Some(progress_rx);
+        let control = TransferControl {
+            cancel,
+            progress: progress_tx,
+            completed_uploads,
+        };
+        self.reply_rx = Some(self.worker.submit(config, operation, Some(control)));
+    }
+
+    fn apply_transfer_progress(&mut self, progress: TransferProgress) {
+        let Some(id) = self.active_transfer_id else {
+            return;
+        };
+        if let Some(item) = self.transfer_queue.iter_mut().find(|item| item.id == id) {
+            item.current_name = progress.current_name;
+            item.completed_bytes = progress.completed_bytes;
+            item.total_bytes = progress.total_bytes;
+        }
+    }
+
+    fn finish_transfer(&mut self, reply: &Reply) {
+        let Some(id) = self.active_transfer_id.take() else {
+            return;
+        };
+        if let Some(item) = self.transfer_queue.iter_mut().find(|item| item.id == id) {
+            match reply {
+                Reply::TransferCancelled => item.status = TransferStatus::Cancelled,
+                Reply::Error(error) => {
+                    item.status = TransferStatus::Failed;
+                    item.error = Some(error.clone());
+                }
+                _ => {
+                    item.status = TransferStatus::Complete;
+                    item.completed_bytes = item.total_bytes;
+                }
+            }
+        }
+        self.active_cancel = None;
+        self.progress_rx = None;
     }
 
     fn navigate_to(&mut self, target: String) {
@@ -315,6 +447,7 @@ impl SmbApp {
                 Operation::DownloadFile {
                     path: path.to_owned(),
                     dest,
+                    transfer_id: 0,
                 },
                 format!("Downloading \"{name}\"…"),
             );
@@ -338,6 +471,7 @@ impl SmbApp {
     }
 
     fn sign_out(&mut self) {
+        self.worker.disconnect();
         self.connected = false;
         self.password.clear();
         self.entries.clear();
@@ -532,6 +666,9 @@ impl SmbApp {
                     ),
                 );
             }
+            Reply::TransferCancelled => {
+                self.push_toast(ToastKind::Info, "Transfer cancelled. You can retry it from Transfers.");
+            }
             Reply::Error(raw) => {
                 let friendly = friendly_error(&raw);
                 if !self.connected {
@@ -715,12 +852,13 @@ impl SmbApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if !dropped.is_empty() && !self.busy {
+        if !dropped.is_empty() {
             let count = dropped.len();
             self.submit(
                 Operation::UploadItems {
                     parent: self.path.clone(),
                     sources: dropped,
+                    transfer_id: 0,
                 },
                 if count == 1 {
                     "Uploading item…".into()
@@ -1076,6 +1214,31 @@ impl SmbApp {
                             ui.add_space(6.0);
                             draw_storage_pill(ui, usage, p);
                         }
+
+                        let pending = self
+                            .transfer_queue
+                            .iter()
+                            .filter(|item| {
+                                matches!(
+                                    item.status,
+                                    TransferStatus::Queued
+                                        | TransferStatus::Running
+                                        | TransferStatus::Cancelling
+                                )
+                            })
+                            .count();
+                        let transfer_label = if pending == 0 {
+                            format!("Transfers ({})", self.transfer_queue.len())
+                        } else {
+                            format!("Transfers ({pending} active)")
+                        };
+                        if ui
+                            .add(secondary_button(&transfer_label, p))
+                            .on_hover_text("View, cancel, and retry file transfers")
+                            .clicked()
+                        {
+                            self.show_transfer_queue = true;
+                        }
                     });
                 });
             });
@@ -1115,6 +1278,128 @@ impl SmbApp {
                     });
                 });
             });
+    }
+
+    fn render_transfer_queue(&mut self, ctx: &egui::Context, p: Palette) {
+        if !self.show_transfer_queue {
+            return;
+        }
+        let mut open = true;
+        let mut cancel_id = None;
+        let mut retry_id = None;
+        let mut clear_finished = false;
+        egui::Window::new("Transfer queue")
+            .open(&mut open)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Transfers run one at a time. Cancelled transfers keep partial data for retry.")
+                        .size(12.0)
+                        .color(p.text_secondary),
+                );
+                ui.add_space(8.0);
+                if self.transfer_queue.is_empty() {
+                    ui.label("No transfers yet.");
+                }
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for item in &self.transfer_queue {
+                        Frame::new()
+                            .fill(p.surface)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&item.label).strong().color(p.text));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(transfer_status_label(item.status))
+                                                .size(11.5)
+                                                .color(transfer_status_color(item.status, p)),
+                                        );
+                                    });
+                                });
+                                if item.status == TransferStatus::Running
+                                    || item.status == TransferStatus::Cancelling
+                                {
+                                    if !item.current_name.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {} of {}",
+                                                item.current_name,
+                                                format_bytes(item.completed_bytes),
+                                                format_bytes(item.total_bytes)
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                        );
+                                    }
+                                    let fraction = if item.total_bytes == 0 {
+                                        0.0
+                                    } else {
+                                        item.completed_bytes as f32 / item.total_bytes as f32
+                                    };
+                                    ui.add(
+                                        egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                                            .show_percentage(),
+                                    );
+                                } else if item.status == TransferStatus::Complete {
+                                    ui.add(egui::ProgressBar::new(1.0).show_percentage());
+                                }
+                                if let Some(error) = &item.error {
+                                    ui.label(RichText::new(error).size(11.0).color(p.danger));
+                                }
+                                ui.horizontal(|ui| {
+                                    if item.status == TransferStatus::Running {
+                                        if ui.add(danger_button("Cancel", p)).clicked() {
+                                            cancel_id = Some(item.id);
+                                        }
+                                    } else if matches!(item.status, TransferStatus::Failed | TransferStatus::Cancelled) {
+                                        if ui.add(primary_button("Retry", p)).clicked() {
+                                            retry_id = Some(item.id);
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(5.0);
+                    }
+                });
+                if ui
+                    .add_enabled(
+                        self.transfer_queue.iter().any(|item| {
+                            matches!(item.status, TransferStatus::Complete | TransferStatus::Cancelled)
+                        }),
+                        subtle_button("Clear finished", p),
+                    )
+                    .clicked()
+                {
+                    clear_finished = true;
+                }
+            });
+
+        self.show_transfer_queue = open;
+        if let Some(id) = cancel_id {
+            if let Some(cancel) = &self.active_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(item) = self.transfer_queue.iter_mut().find(|item| item.id == id) {
+                item.status = TransferStatus::Cancelling;
+            }
+        }
+        if let Some(id) = retry_id {
+            if let Some(item) = self.transfer_queue.iter_mut().find(|item| item.id == id) {
+                item.status = TransferStatus::Queued;
+                item.completed_bytes = 0;
+                item.total_bytes = 0;
+                item.error = None;
+            }
+            self.start_next_transfer();
+        }
+        if clear_finished {
+            self.transfer_queue.retain(|item| {
+                !matches!(item.status, TransferStatus::Complete | TransferStatus::Cancelled)
+            });
+        }
     }
 
     fn render_editor_panel(&mut self, ctx: &egui::Context, p: Palette) {
@@ -1169,7 +1454,7 @@ impl SmbApp {
                             if icon_button(ui, Icon::Close, "Close editor", true, p).clicked() {
                                 trigger_close = true;
                             }
-                            if icon_button(ui, Icon::Download, "Download file", !self.busy, p)
+                            if icon_button(ui, Icon::Download, "Download file", true, p)
                                 .clicked()
                             {
                                 trigger_download = Some(editor.path.clone());
@@ -1448,7 +1733,7 @@ impl SmbApp {
 
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!self.busy, primary_button("+ Upload file", p))
+                        .add_enabled(true, primary_button("+ Upload file", p))
                         .on_hover_text("Pick local files to upload (or drag & drop anywhere)")
                         .clicked()
                     {
@@ -1459,6 +1744,7 @@ impl SmbApp {
                                     Operation::UploadItems {
                                         parent: self.path.clone(),
                                         sources: files,
+                                        transfer_id: 0,
                                     },
                                     if count == 1 {
                                         "Uploading file…".into()
@@ -1470,7 +1756,7 @@ impl SmbApp {
                         }
                     }
                     if ui
-                        .add_enabled(!self.busy, secondary_button("Upload folder", p))
+                        .add_enabled(true, secondary_button("Upload folder", p))
                         .clicked()
                     {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -1479,6 +1765,7 @@ impl SmbApp {
                                 Operation::UploadItems {
                                     parent: self.path.clone(),
                                     sources: vec![folder],
+                                    transfer_id: 0,
                                 },
                                 format!("Uploading folder \"{name}\"…"),
                             );
@@ -1641,7 +1928,7 @@ impl SmbApp {
                                                 }
                                                 if ui
                                                     .add_enabled(
-                                                        !self.busy,
+                                                        true,
                                                         primary_button("Upload files", p),
                                                     )
                                                     .clicked()
@@ -1654,6 +1941,7 @@ impl SmbApp {
                                                                 Operation::UploadItems {
                                                                     parent: self.path.clone(),
                                                                     sources: files,
+                                                                    transfer_id: 0,
                                                                 },
                                                                 "Uploading files…",
                                                             );
@@ -1960,7 +2248,7 @@ impl SmbApp {
                                     if !selected.is_directory
                                         && ui
                                             .add_enabled(
-                                                !self.busy,
+                                                true,
                                                 secondary_button("Download", p),
                                             )
                                             .clicked()
@@ -2596,20 +2884,39 @@ impl eframe::App for SmbApp {
             self.theme_initialized = true;
         }
 
-        if let Some(rx) = &self.reply_rx {
-            match rx.try_recv() {
-                Ok(reply) => {
-                    self.reply_rx = None;
-                    self.apply_reply(ctx, reply);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.reply_rx = None;
-                    self.busy = false;
-                    self.busy_label.clear();
-                    self.push_toast(ToastKind::Error, "The SMB operation ended unexpectedly.");
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
+        let progress_updates = self
+            .progress_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for progress in progress_updates {
+            self.apply_transfer_progress(progress);
+        }
+
+        let received = self.reply_rx.as_ref().map(Receiver::try_recv);
+        match received {
+            Some(Ok(reply)) => {
+                self.reply_rx = None;
+                self.finish_transfer(&reply);
+                self.apply_reply(ctx, reply);
+                self.start_next_transfer();
             }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.reply_rx = None;
+                self.busy = false;
+                self.busy_label.clear();
+                if let Some(id) = self.active_transfer_id.take() {
+                    if let Some(item) = self.transfer_queue.iter_mut().find(|item| item.id == id) {
+                        item.status = TransferStatus::Failed;
+                        item.error = Some("Transfer worker ended unexpectedly.".into());
+                    }
+                }
+                self.active_cancel = None;
+                self.progress_rx = None;
+                self.push_toast(ToastKind::Error, "The background operation ended unexpectedly.");
+                self.start_next_transfer();
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
 
         self.handle_shortcuts(ctx);
@@ -2619,6 +2926,7 @@ impl eframe::App for SmbApp {
         } else {
             self.render_header(ctx, p);
             self.render_status_bar(ctx, p);
+            self.render_transfer_queue(ctx, p);
             self.render_editor_panel(ctx, p);
             self.render_browser(ctx, p);
             self.render_preview(ctx, p);
@@ -2680,6 +2988,26 @@ fn draw_storage_pill(ui: &mut egui::Ui, usage: DiskUsage, p: Palette) {
             format_bytes(usage.total_bytes),
             ratio * 100.0
         ));
+}
+
+fn transfer_status_label(status: TransferStatus) -> &'static str {
+    match status {
+        TransferStatus::Queued => "Queued",
+        TransferStatus::Running => "Transferring",
+        TransferStatus::Cancelling => "Cancelling…",
+        TransferStatus::Complete => "Complete",
+        TransferStatus::Cancelled => "Cancelled",
+        TransferStatus::Failed => "Failed",
+    }
+}
+
+fn transfer_status_color(status: TransferStatus, p: Palette) -> Color32 {
+    match status {
+        TransferStatus::Complete => p.success,
+        TransferStatus::Failed => p.danger,
+        TransferStatus::Cancelled | TransferStatus::Cancelling => p.warning,
+        TransferStatus::Queued | TransferStatus::Running => p.text_secondary,
+    }
 }
 
 fn load_preview_texture(preview: &mut PreviewState, ctx: &egui::Context) {

@@ -1,6 +1,13 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc::{self, Receiver, Sender}};
+use std::thread;
+
+use smb2::{SmbClient, Tree};
 
 use super::helpers::{format_bytes, join_path, local_name, parent_path};
 
@@ -18,7 +25,7 @@ pub struct DiskUsage {
     pub free_bytes: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionConfig {
     pub server: String,
     pub share: String,
@@ -27,6 +34,112 @@ pub struct ConnectionConfig {
     pub password: String,
 }
 
+pub struct SmbWorker {
+    commands: Sender<WorkerCommand>,
+}
+
+enum WorkerCommand {
+    Run {
+        config: ConnectionConfig,
+        operation: Operation,
+        control: Option<TransferControl>,
+        reply: Sender<Reply>,
+    },
+    Disconnect,
+}
+
+impl SmbWorker {
+    pub fn new() -> Self {
+        let (commands, command_rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("glitch-samba-smb-worker".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let mut session: Option<(ConnectionConfig, SmbClient, Tree)> = None;
+                while let Ok(command) = command_rx.recv() {
+                    match command {
+                        WorkerCommand::Disconnect => session = None,
+                        WorkerCommand::Run {
+                            config,
+                            operation,
+                            control,
+                            reply: reply_tx,
+                        } => {
+                            if session
+                                .as_ref()
+                                .is_none_or(|(current, _, _)| current != &config)
+                            {
+                                session = None;
+                                let connected = runtime.block_on(async {
+                                    crate::auth::authentication::connect_share_to(
+                                        config.server.trim(),
+                                        config.share.trim(),
+                                        config.domain.trim(),
+                                        config.username.trim(),
+                                        &config.password,
+                                    )
+                                    .await
+                                    .map_err(|error| error.to_string())
+                                });
+                                match connected {
+                                    Ok((client, tree)) => {
+                                        session = Some((config.clone(), client, tree));
+                                    }
+                                    Err(error) => {
+                                        let _ = reply_tx.send(Reply::Error(error));
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            let result = if let Some((_, client, tree)) = &mut session {
+                                runtime.block_on(run_connected(client, tree, operation, control))
+                            } else {
+                                Err("SMB session is not connected.".into())
+                            };
+                            if result.is_err() {
+                                session = None;
+                            }
+                            let response = result.unwrap_or_else(Reply::Error);
+                            let _ = reply_tx.send(response);
+                        }
+                    }
+                }
+            })
+            .expect("could not start SMB worker thread");
+        Self { commands }
+    }
+
+    pub fn submit(
+        &self,
+        config: ConnectionConfig,
+        operation: Operation,
+        control: Option<TransferControl>,
+    ) -> Receiver<Reply> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let command = WorkerCommand::Run {
+            config,
+            operation,
+            control,
+            reply: reply_tx.clone(),
+        };
+        if self.commands.send(command).is_err() {
+            let _ = reply_tx.send(Reply::Error("SMB worker is unavailable.".into()));
+        }
+        reply_rx
+    }
+
+    pub fn disconnect(&self) {
+        let _ = self.commands.send(WorkerCommand::Disconnect);
+    }
+}
+
+#[derive(Clone)]
 pub enum Operation {
     List {
         path: String,
@@ -43,10 +156,12 @@ pub enum Operation {
     UploadItems {
         parent: String,
         sources: Vec<PathBuf>,
+        transfer_id: u64,
     },
     DownloadFile {
         path: String,
         dest: PathBuf,
+        transfer_id: u64,
     },
     ReadFile(String),
     SaveFile {
@@ -105,23 +220,44 @@ pub enum Reply {
         dest: PathBuf,
         bytes: u64,
     },
+    TransferCancelled,
     Error(String),
 }
 
-pub async fn run_operation(
-    config: &ConnectionConfig,
-    operation: Operation,
-) -> Result<Reply, String> {
-    let (mut client, mut tree) = crate::auth::authentication::connect_share_to(
-        config.server.trim(),
-        config.share.trim(),
-        config.domain.trim(),
-        config.username.trim(),
-        &config.password,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+#[derive(Clone, Debug)]
+pub struct TransferProgress {
+    pub current_name: String,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+}
 
+#[derive(Clone)]
+pub struct TransferControl {
+    pub cancel: Arc<AtomicBool>,
+    pub progress: Sender<TransferProgress>,
+    pub completed_uploads: Arc<Mutex<HashSet<String>>>,
+}
+
+impl TransferControl {
+    fn send_progress(&self, name: &str, completed_bytes: u64, total_bytes: u64) {
+        let _ = self.progress.send(TransferProgress {
+            current_name: name.to_owned(),
+            completed_bytes,
+            total_bytes,
+        });
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+pub async fn run_connected(
+    mut client: &mut SmbClient,
+    mut tree: &mut Tree,
+    operation: Operation,
+    control: Option<TransferControl>,
+) -> Result<Reply, String> {
     match operation {
         Operation::List {
             path,
@@ -160,10 +296,16 @@ pub async fn run_operation(
             )
             .await
         }
-        Operation::UploadItems { parent, sources } => {
+        Operation::UploadItems {
+            parent,
+            sources,
+            transfer_id,
+        } => {
             let mut uploaded_files = 0usize;
             let mut uploaded_folders = 0usize;
             let mut total_bytes = 0u64;
+            let mut upload_jobs = Vec::new();
+            let mut remote_folders = Vec::new();
             let mut single_label: Option<String> = None;
 
             for source in &sources {
@@ -176,37 +318,52 @@ pub async fn run_operation(
 
                 if meta.is_dir() {
                     let remote_root = join_path(&parent, &name);
-                    ensure_remote_directory(&mut client, &mut tree, &remote_root).await?;
-                    let mut stack = vec![(source.clone(), remote_root)];
-                    while let Some((local_dir, remote_dir)) = stack.pop() {
-                        let children = fs::read_dir(&local_dir).map_err(|error| {
-                            format!("Cannot read {}: {error}", local_dir.display())
-                        })?;
-                        for child in children {
-                            let child = child.map_err(|error| error.to_string())?;
-                            let kind = child.file_type().map_err(|error| error.to_string())?;
-                            let local_child = child.path();
-                            let child_name = local_name(&local_child)?;
-                            let remote_child = join_path(&remote_dir, &child_name);
-
-                            if kind.is_dir() {
-                                ensure_remote_directory(&mut client, &mut tree, &remote_child)
-                                    .await?;
-                                stack.push((local_child, remote_child));
-                            } else if kind.is_file() {
-                                total_bytes +=
-                                    upload_file(&mut client, &tree, &local_child, &remote_child)
-                                        .await?;
-                                uploaded_files += 1;
-                            }
-                        }
-                    }
+                    collect_upload_tree(
+                        source,
+                        &remote_root,
+                        &mut remote_folders,
+                        &mut upload_jobs,
+                    )?;
                     uploaded_folders += 1;
                 } else if meta.is_file() {
                     let remote_path = join_path(&parent, &name);
-                    total_bytes += upload_file(&mut client, &tree, source, &remote_path).await?;
-                    uploaded_files += 1;
+                    upload_jobs.push((source.clone(), remote_path, meta.len()));
                 }
+            }
+
+            for folder in &remote_folders {
+                ensure_remote_directory(&mut client, &mut tree, folder).await?;
+            }
+            let all_bytes: u64 = upload_jobs.iter().map(|(_, _, size)| *size).sum();
+            let mut completed_bytes = 0u64;
+            for (source, remote_path, file_size) in upload_jobs {
+                if control.as_ref().is_some_and(TransferControl::is_cancelled) {
+                    return Ok(Reply::TransferCancelled);
+                }
+                let current_name = source
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let Some(written) = upload_file(
+                    &mut client,
+                    &mut tree,
+                    &source,
+                    &remote_path,
+                    transfer_id,
+                    completed_bytes,
+                    all_bytes,
+                    file_size,
+                    control.as_ref(),
+                    &current_name,
+                )
+                .await?
+                else {
+                    return Ok(Reply::TransferCancelled);
+                };
+                total_bytes += written;
+                completed_bytes += file_size;
+                uploaded_files += 1;
             }
 
             let summary = if let Some(name) = single_label {
@@ -229,23 +386,38 @@ pub async fn run_operation(
 
             listing(&mut client, &mut tree, parent, Some(summary), true).await
         }
-        Operation::DownloadFile { path, dest } => {
-            let data = client
-                .read_file(&mut tree, &path)
+        Operation::DownloadFile {
+            path,
+            dest,
+            transfer_id,
+        } => {
+            let name = super::helpers::file_name_from_path(&path).to_owned();
+            let metadata = client
+                .stat(&mut tree, &path)
                 .await
                 .map_err(|error| error.to_string())?;
-            let bytes = data.len() as u64;
-            let mut file = File::create(&dest)
-                .map_err(|error| format!("Could not create {}: {error}", dest.display()))?;
-            file.write_all(&data)
-                .map_err(|error| format!("Could not write {}: {error}", dest.display()))?;
-            let name = super::helpers::file_name_from_path(&path).to_owned();
-            Ok(Reply::Downloaded { name, dest, bytes })
+            let bytes = download_file(
+                &mut client,
+                &tree,
+                &path,
+                &dest,
+                transfer_id,
+                metadata.size,
+                control.as_ref(),
+                &name,
+            )
+            .await?;
+            match bytes {
+                Some(bytes) => Ok(Reply::Downloaded { name, dest, bytes }),
+                None => Ok(Reply::TransferCancelled),
+            }
         }
         Operation::ReadFile(path) => {
             const MAX_PREVIEW_FILE_SIZE: u64 = 64 * 1024 * 1024;
-            let metadata = client
-                .stat(&mut tree, &path)
+            // This compound request gets the file data and its size in one
+            // SMB round trip, avoiding a separate stat for common small files.
+            let (mut data, metadata) = client
+                .read_file_compound_with_info(&mut tree, &path)
                 .await
                 .map_err(|error| error.to_string())?;
             if metadata.size > MAX_PREVIEW_FILE_SIZE {
@@ -254,10 +426,12 @@ pub async fn run_operation(
                     size: metadata.size,
                 });
             }
-            let data = client
-                .read_file(&mut tree, &path)
-                .await
-                .map_err(|error| error.to_string())?;
+            if metadata.size > data.len() as u64 {
+                data = client
+                    .read_file(&mut tree, &path)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             preview_file(path, data)
         }
         Operation::SaveFile { path, contents } => {
@@ -395,19 +569,77 @@ fn pixel_image(image: image::DynamicImage) -> PixelImage {
 
 async fn upload_file(
     client: &mut smb2::SmbClient,
-    tree: &smb2::Tree,
+    tree: &mut smb2::Tree,
     local_path: &Path,
     remote_path: &str,
-) -> Result<u64, String> {
+    transfer_id: u64,
+    completed_before: u64,
+    total_bytes: u64,
+    file_size: u64,
+    control: Option<&TransferControl>,
+    display_name: &str,
+) -> Result<Option<u64>, String> {
     let mut local_file = File::open(local_path)
         .map_err(|error| format!("Cannot open {}: {error}", local_path.display()))?;
-    let mut writer = client
-        .create_file_writer_exclusive(tree, remote_path)
+    let temporary_path = upload_temp_path(remote_path, transfer_id);
+    let existing_temp = client
+        .stat(tree, &temporary_path)
         .await
+        .ok()
+        .map(|info| info.size);
+    if let Ok(existing_target) = client.stat(tree, remote_path).await {
+        let is_completed_by_this_transfer = control.is_some_and(|control| {
+            control
+                .completed_uploads
+                .lock()
+                .is_ok_and(|completed| completed.contains(remote_path))
+        });
+        if is_completed_by_this_transfer && existing_target.size == file_size {
+            if let Some(control) = control {
+                control.send_progress(display_name, completed_before + file_size, total_bytes);
+            }
+            return Ok(Some(file_size));
+        }
+        return Err(format!(
+            "A remote file named \"{}\" already exists.",
+            super::helpers::file_name_from_path(remote_path)
+        ));
+    }
+    let mut writer = if let Some(offset) = existing_temp.filter(|size| *size <= file_size) {
+        client
+            .create_file_writer_at(tree, &temporary_path, offset)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        if existing_temp.is_some() {
+            client
+                .delete_file(tree, &temporary_path)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        client
+            .create_file_writer_exclusive(tree, &temporary_path)
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    let offset = existing_temp.unwrap_or(0).min(file_size);
+    local_file
+        .seek(SeekFrom::Start(offset))
         .map_err(|error| error.to_string())?;
     let mut buffer = vec![0u8; 1024 * 1024];
-    let mut bytes = 0u64;
+    let mut bytes = offset;
+    if let Some(control) = control {
+        control.send_progress(display_name, completed_before + bytes, total_bytes);
+    }
     loop {
+        if control.is_some_and(TransferControl::is_cancelled) {
+            writer
+                .flush_checkpoint()
+                .await
+                .map_err(|error| error.to_string())?;
+            writer.abort().await.map_err(|error| error.to_string())?;
+            return Ok(None);
+        }
         let count = local_file
             .read(&mut buffer)
             .map_err(|error| format!("Cannot read {}: {error}", local_path.display()))?;
@@ -419,9 +651,125 @@ async fn upload_file(
             .await
             .map_err(|error| error.to_string())?;
         bytes += count as u64;
+        if let Some(control) = control {
+            control.send_progress(display_name, completed_before + bytes, total_bytes);
+        }
     }
     writer.finish().await.map_err(|error| error.to_string())?;
-    Ok(bytes)
+    client
+        .rename(tree, &temporary_path, remote_path)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(control) = control {
+        if let Ok(mut completed) = control.completed_uploads.lock() {
+            completed.insert(remote_path.to_owned());
+        }
+    }
+    Ok(Some(bytes))
+}
+
+fn upload_temp_path(remote_path: &str, transfer_id: u64) -> String {
+    let parent = parent_path(remote_path);
+    let name = super::helpers::file_name_from_path(remote_path);
+    join_path(&parent, &format!(".{name}.glitch-samba-{transfer_id}.part"))
+}
+
+fn collect_upload_tree(
+    local_root: &Path,
+    remote_root: &str,
+    folders: &mut Vec<String>,
+    files: &mut Vec<(PathBuf, String, u64)>,
+) -> Result<(), String> {
+    let mut stack = vec![(local_root.to_owned(), remote_root.to_owned())];
+    folders.push(remote_root.to_owned());
+    while let Some((local_dir, remote_dir)) = stack.pop() {
+        let children = fs::read_dir(&local_dir)
+            .map_err(|error| format!("Cannot read {}: {error}", local_dir.display()))?;
+        for child in children {
+            let child = child.map_err(|error| error.to_string())?;
+            let kind = child.file_type().map_err(|error| error.to_string())?;
+            let local_child = child.path();
+            let remote_child = join_path(&remote_dir, &local_name(&local_child)?);
+            if kind.is_dir() {
+                folders.push(remote_child.clone());
+                stack.push((local_child, remote_child));
+            } else if kind.is_file() {
+                let size = child.metadata().map_err(|error| error.to_string())?.len();
+                files.push((local_child, remote_child, size));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn download_file(
+    client: &mut smb2::SmbClient,
+    tree: &smb2::Tree,
+    remote_path: &str,
+    dest: &Path,
+    transfer_id: u64,
+    total_bytes: u64,
+    control: Option<&TransferControl>,
+    display_name: &str,
+) -> Result<Option<u64>, String> {
+    let dest_name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let partial = dest.with_file_name(format!(".{dest_name}.glitch-samba-{transfer_id}.part"));
+    let mut output = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&partial)
+        .map_err(|error| format!("Could not create {}: {error}", partial.display()))?;
+    let mut offset = output
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .len()
+        .min(total_bytes);
+    output.set_len(offset).map_err(|error| error.to_string())?;
+    output
+        .seek(SeekFrom::Start(offset))
+        .map_err(|error| error.to_string())?;
+
+    let reader = client
+        .open_file_reader(tree, remote_path)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(control) = control {
+        control.send_progress(display_name, offset, total_bytes);
+    }
+    while offset < total_bytes {
+        if control.is_some_and(TransferControl::is_cancelled) {
+            reader.close().await.map_err(|error| error.to_string())?;
+            return Ok(None);
+        }
+        let chunk = reader
+            .read_at(offset, (1024 * 1024) as u64)
+            .await
+            .map_err(|error| error.to_string())?;
+        if chunk.is_empty() {
+            break;
+        }
+        output
+            .write_all(&chunk)
+            .map_err(|error| format!("Could not write {}: {error}", partial.display()))?;
+        offset += chunk.len() as u64;
+        if let Some(control) = control {
+            control.send_progress(display_name, offset, total_bytes);
+        }
+    }
+    reader.close().await.map_err(|error| error.to_string())?;
+    output.flush().map_err(|error| error.to_string())?;
+    if offset != total_bytes {
+        return Err(format!(
+            "Download ended early at {} of {} bytes.",
+            format_bytes(offset),
+            format_bytes(total_bytes)
+        ));
+    }
+    drop(output);
+    fs::rename(&partial, dest)
+        .map_err(|error| format!("Could not finish download to {}: {error}", dest.display()))?;
+    Ok(Some(offset))
 }
 
 async fn ensure_remote_directory(
