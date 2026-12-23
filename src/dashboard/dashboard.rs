@@ -1,4 +1,5 @@
 use std::sync::mpsc::{self, Receiver};
+use std::{fs, io::Read, path::PathBuf};
 
 #[derive(Clone)]
 struct Entry {
@@ -11,6 +12,8 @@ enum Operation {
     List(String),
     CreateFile { parent: String, name: String },
     CreateFolder { parent: String, name: String },
+    UploadFile { parent: String, source: PathBuf },
+    UploadFolder { parent: String, source: PathBuf },
     ReadFile(String),
     SaveFile { path: String, contents: String },
     Delete { path: String, is_directory: bool },
@@ -27,7 +30,22 @@ enum Reply {
         path: String,
         contents: String,
     },
+    ImageLoaded {
+        path: String,
+        image: PixelImage,
+    },
+    PdfLoaded {
+        path: String,
+        pages: Vec<PixelImage>,
+        total_pages: usize,
+    },
     Error(String),
+}
+
+struct PixelImage {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
 }
 
 struct SmbApp {
@@ -43,6 +61,11 @@ struct SmbApp {
     rename_to: String,
     editor_path: Option<String>,
     editor_contents: String,
+    preview_title: Option<String>,
+    preview_pages: Vec<PixelImage>,
+    preview_page: usize,
+    preview_total_pages: usize,
+    preview_texture: Option<egui::TextureHandle>,
     confirm_delete: bool,
     reply_rx: Option<Receiver<Reply>>,
 }
@@ -62,6 +85,11 @@ impl Default for SmbApp {
             rename_to: String::new(),
             editor_path: None,
             editor_contents: String::new(),
+            preview_title: None,
+            preview_pages: Vec::new(),
+            preview_page: 0,
+            preview_total_pages: 0,
+            preview_texture: None,
             confirm_delete: false,
             reply_rx: None,
         }
@@ -92,7 +120,7 @@ impl SmbApp {
         });
     }
 
-    fn apply_reply(&mut self, reply: Reply) {
+    fn apply_reply(&mut self, ctx: &egui::Context, reply: Reply) {
         self.busy = false;
         match reply {
             Reply::Listing {
@@ -111,7 +139,46 @@ impl SmbApp {
                 self.editor_contents = contents;
                 self.status = "File opened. Save to write changes to the share.".into();
             }
+            Reply::ImageLoaded { path, image } => {
+                self.preview_title = Some(path);
+                self.preview_pages = vec![image];
+                self.preview_page = 0;
+                self.preview_total_pages = 1;
+                self.load_preview_texture(ctx);
+                self.status = "Image preview opened.".into();
+            }
+            Reply::PdfLoaded {
+                path,
+                pages,
+                total_pages,
+            } => {
+                self.preview_title = Some(path);
+                self.preview_pages = pages;
+                self.preview_page = 0;
+                self.preview_total_pages = total_pages;
+                self.load_preview_texture(ctx);
+                self.status = if total_pages > self.preview_pages.len() {
+                    format!(
+                        "PDF preview opened. Rendering the first {} of {total_pages} pages.",
+                        self.preview_pages.len()
+                    )
+                } else {
+                    format!("PDF preview opened: {total_pages} pages.")
+                };
+            }
             Reply::Error(error) => self.status = format!("Operation failed: {error}"),
+        }
+    }
+
+    fn load_preview_texture(&mut self, ctx: &egui::Context) {
+        if let Some(image) = self.preview_pages.get(self.preview_page) {
+            let color_image =
+                egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.rgba);
+            self.preview_texture = Some(ctx.load_texture(
+                format!("preview-{}", self.preview_page),
+                color_image,
+                egui::TextureOptions::LINEAR,
+            ));
         }
     }
 }
@@ -122,7 +189,7 @@ impl eframe::App for SmbApp {
             match rx.try_recv() {
                 Ok(reply) => {
                     self.reply_rx = None;
-                    self.apply_reply(reply);
+                    self.apply_reply(ctx, reply);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.reply_rx = None;
@@ -242,6 +309,28 @@ impl eframe::App for SmbApp {
                             name: self.new_name.trim().to_owned(),
                         });
                         self.new_name.clear();
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Upload file…"))
+                        .clicked()
+                    {
+                        if let Some(source) = rfd::FileDialog::new().pick_file() {
+                            self.submit(Operation::UploadFile {
+                                parent: self.path.clone(),
+                                source,
+                            });
+                        }
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Upload folder…"))
+                        .clicked()
+                    {
+                        if let Some(source) = rfd::FileDialog::new().pick_folder() {
+                            self.submit(Operation::UploadFolder {
+                                parent: self.path.clone(),
+                                source,
+                            });
+                        }
                     }
                 });
 
@@ -377,6 +466,54 @@ impl eframe::App for SmbApp {
                 });
         }
 
+        if let Some(title) = self.preview_title.clone() {
+            let mut open = true;
+            egui::Window::new(title)
+                .open(&mut open)
+                .default_size([760.0, 640.0])
+                .show(ctx, |ui| {
+                    if self.preview_total_pages > 1 {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(self.preview_page > 0, egui::Button::new("← Previous"))
+                                .clicked()
+                            {
+                                self.preview_page -= 1;
+                                self.load_preview_texture(ctx);
+                            }
+                            ui.label(format!(
+                                "Page {} of {}",
+                                self.preview_page + 1,
+                                self.preview_total_pages
+                            ));
+                            if ui
+                                .add_enabled(
+                                    self.preview_page + 1 < self.preview_pages.len(),
+                                    egui::Button::new("Next →"),
+                                )
+                                .clicked()
+                            {
+                                self.preview_page += 1;
+                                self.load_preview_texture(ctx);
+                            }
+                        });
+                    }
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        if let Some(texture) = &self.preview_texture {
+                            let available = ui.available_size();
+                            let size = texture.size_vec2();
+                            let scale = (available.x / size.x).min(available.y / size.y).min(1.0);
+                            ui.image((texture.id(), size * scale.max(0.1)));
+                        }
+                    });
+                });
+            if !open {
+                self.preview_title = None;
+                self.preview_pages.clear();
+                self.preview_texture = None;
+            }
+        }
+
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -429,14 +566,64 @@ async fn run_operation(
             )
             .await
         }
+        Operation::UploadFile { parent, source } => {
+            let name = local_name(&source)?;
+            let remote_path = join_path(&parent, &name);
+            let bytes = upload_file(&mut client, &tree, &source, &remote_path).await?;
+            listing(
+                &mut client,
+                &mut tree,
+                parent,
+                format!("Uploaded {name} ({}).", format_bytes(bytes)),
+            )
+            .await
+        }
+        Operation::UploadFolder { parent, source } => {
+            let name = local_name(&source)?;
+            let remote_root = join_path(&parent, &name);
+            ensure_remote_directory(&mut client, &mut tree, &remote_root).await?;
+            let mut stack = vec![(source, remote_root)];
+            let mut files = 0usize;
+            let mut bytes = 0u64;
+
+            while let Some((local_dir, remote_dir)) = stack.pop() {
+                let children = fs::read_dir(&local_dir)
+                    .map_err(|error| format!("Cannot read {}: {error}", local_dir.display()))?;
+                for child in children {
+                    let child = child.map_err(|error| error.to_string())?;
+                    let kind = child.file_type().map_err(|error| error.to_string())?;
+                    let local_child = child.path();
+                    let child_name = local_name(&local_child)?;
+                    let remote_child = join_path(&remote_dir, &child_name);
+
+                    if kind.is_dir() {
+                        ensure_remote_directory(&mut client, &mut tree, &remote_child).await?;
+                        stack.push((local_child, remote_child));
+                    } else if kind.is_file() {
+                        bytes +=
+                            upload_file(&mut client, &tree, &local_child, &remote_child).await?;
+                        files += 1;
+                    }
+                }
+            }
+
+            listing(
+                &mut client,
+                &mut tree,
+                parent,
+                format!(
+                    "Uploaded folder {name}: {files} files, {}.",
+                    format_bytes(bytes)
+                ),
+            )
+            .await
+        }
         Operation::ReadFile(path) => {
             let data = client
                 .read_file(&mut tree, &path)
                 .await
                 .map_err(|error| error.to_string())?;
-            let contents = String::from_utf8(data)
-                .map_err(|_| "This file is not UTF-8 text and cannot be edited here.".to_owned())?;
-            Ok(Reply::FileLoaded { path, contents })
+            preview_file(path, data)
         }
         Operation::SaveFile { path, contents } => {
             client
@@ -486,6 +673,125 @@ async fn run_operation(
             .await
         }
     }
+}
+
+fn preview_file(path: String, data: Vec<u8>) -> Result<Reply, String> {
+    let is_pdf = path.to_ascii_lowercase().ends_with(".pdf") || data.starts_with(b"%PDF-");
+    if is_pdf {
+        let pdf = hayro::hayro_syntax::Pdf::new(data)
+            .map_err(|error| format!("Could not open PDF: {error:?}"))?;
+        let total_pages = pdf.pages().len();
+        if total_pages == 0 {
+            return Err("The PDF has no pages.".into());
+        }
+        const MAX_PAGES: usize = 20;
+        let cache = hayro::RenderCache::new();
+        let interpreter_settings = hayro::hayro_interpret::InterpreterSettings::default();
+        let render_settings = hayro::RenderSettings::default();
+        let pixmap_settings = hayro::PixmapSettings {
+            x_scale: 1.25,
+            y_scale: 1.25,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        };
+        let mut pages = Vec::new();
+        for page in pdf.pages().iter().take(MAX_PAGES) {
+            let png = hayro::render(
+                page,
+                &cache,
+                &interpreter_settings,
+                &render_settings,
+                &pixmap_settings,
+            )
+            .into_png()
+            .map_err(|error| format!("Could not render PDF page: {error:?}"))?;
+            let image = image::load_from_memory(&png)
+                .map_err(|error| format!("Could not decode rendered PDF page: {error}"))?;
+            pages.push(pixel_image(image));
+        }
+        return Ok(Reply::PdfLoaded {
+            path,
+            pages,
+            total_pages,
+        });
+    }
+
+    if let Ok(image) = image::load_from_memory(&data) {
+        return Ok(Reply::ImageLoaded {
+            path,
+            image: pixel_image(image),
+        });
+    }
+
+    match String::from_utf8(data) {
+        Ok(contents) => Ok(Reply::FileLoaded { path, contents }),
+        Err(_) => Err("This file format cannot be previewed here.".into()),
+    }
+}
+
+fn pixel_image(image: image::DynamicImage) -> PixelImage {
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    PixelImage {
+        width: width as usize,
+        height: height as usize,
+        rgba: rgba.into_raw(),
+    }
+}
+
+async fn upload_file(
+    client: &mut smb2::SmbClient,
+    tree: &smb2::Tree,
+    local_path: &std::path::Path,
+    remote_path: &str,
+) -> Result<u64, String> {
+    let mut local_file = fs::File::open(local_path)
+        .map_err(|error| format!("Cannot open {}: {error}", local_path.display()))?;
+    let mut writer = client
+        .create_file_writer_exclusive(tree, remote_path)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let count = local_file
+            .read(&mut buffer)
+            .map_err(|error| format!("Cannot read {}: {error}", local_path.display()))?;
+        if count == 0 {
+            break;
+        }
+        writer
+            .write_chunk(&buffer[..count])
+            .await
+            .map_err(|error| error.to_string())?;
+        bytes += count as u64;
+    }
+    writer.finish().await.map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
+async fn ensure_remote_directory(
+    client: &mut smb2::SmbClient,
+    tree: &mut smb2::Tree,
+    remote_path: &str,
+) -> Result<(), String> {
+    if let Err(create_error) = client.create_directory(tree, remote_path).await {
+        if client.list_directory(tree, remote_path).await.is_err() {
+            return Err(create_error.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn local_name(path: &std::path::Path) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    if !valid_name(&name) {
+        return Err(format!("Unsupported local item name: {name}"));
+    }
+    Ok(name)
 }
 
 async fn listing(
