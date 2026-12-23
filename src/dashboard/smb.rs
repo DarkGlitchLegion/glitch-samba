@@ -243,6 +243,17 @@ pub async fn run_operation(
             Ok(Reply::Downloaded { name, dest, bytes })
         }
         Operation::ReadFile(path) => {
+            const MAX_PREVIEW_FILE_SIZE: u64 = 64 * 1024 * 1024;
+            let metadata = client
+                .stat(&mut tree, &path)
+                .await
+                .map_err(|error| error.to_string())?;
+            if metadata.size > MAX_PREVIEW_FILE_SIZE {
+                return Ok(Reply::UnsupportedPreview {
+                    path,
+                    size: metadata.size,
+                });
+            }
             let data = client
                 .read_file(&mut tree, &path)
                 .await
@@ -346,8 +357,8 @@ fn preview_file(path: String, data: Vec<u8>) -> Result<Reply, String> {
 
     if image::guess_format(&data).is_ok() {
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(6_000);
-        limits.max_image_height = Some(6_000);
+        limits.max_image_width = Some(4_096);
+        limits.max_image_height = Some(4_096);
         limits.max_alloc = Some(128 * 1024 * 1024);
         let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
             .with_guessed_format()
